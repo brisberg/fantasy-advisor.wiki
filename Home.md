@@ -1,1 +1,1 @@
-Welcome to the fantasy-advisor wiki!
+Welcome to the Fantasy wiki!

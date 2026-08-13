@@ -1,28 +1,110 @@
-# Overview
+# High-Level Architecture Design
 
-The system has a few primary goals:
+## System Architecture Overview
 
-- Evaluate the strength of a particular roster in a particular league
-- Enumerate all possible reasonable pickup/drops
-- Select from the best possible options
-- Execute the roster movements on the Yahoo API
+The Fantasy Sports AI Agent operates on **three concentric rings**, each running on different cadences:
 
+1. **Data Ring** — Continuous ingestion, normalization, and storage
+2. **Intelligence Ring** — Periodic reasoning and decision-making
+3. **Action Ring** — Near-real-time UI interactions and lineup changes
 
-# Evaluation
+---
 
-To evaluate a particular roster, we need a couple of things:
+## Technology Stack
 
-- Fetch the scoring rules of the particular league being played.
-- Fetch the current state of all players in the league
-- Fetch "predictive" scores of all players for this week
-- Calculate expected score for all teams in the league
+### Frontend
+Frontend Webapp for viewing current league status, reports and evaulations, performing manual actions, and human review steps.
 
+See **[Frontend.md](Frontend.md)** for frontend technology and design decisions.
 
-# Enumeration
+### Backend & Orchestration
+**Firebase** with selective use:
+- **Firestore**: Real-time operational data (rosters, matchups, player status)
+- **Cloud Functions**: Lightweight scheduled triggers and webhook receivers
+- **Secret Manager**: OAuth token storage (encrypted)
 
-Enumerate all possible waiver pickups to see which would be beneficial.
+**Python service on Cloud Run** for heavy computation:
+- Projection aggregation across multiple sources
+- LLM-based reasoning and decision-making
+- Stateless architecture (scales to zero)
+- Rich data science ecosystem (pandas, scikit-learn)
 
-# Execute changes
+See **[Backend.md](Backend.md)** for detailed design decisions.
 
-Actually perform the roster swaps on Yahoo through their API.
-This will require an API client.
+### Data Layer - Two-Tier Storage Model
+
+**Firestore (Operational, Real-Time)**
+
+**BigQuery (Analytical, Historical)**
+
+Firestore handles real-time UI updates. BigQuery is purpose-built for retrospective analysis (trade evaluation, waiver ROI, positional strength).
+
+See **[Data-Storage.md](Data-Storage.md)** for detailed schema.
+
+---
+
+## Intelligence Layer - The Core Pattern
+
+The system uses an **agentic loop with human review gate**:
+
+```
+[Scheduled Trigger (Cloud Function)]
+         ↓
+[Ingest Current State] ← Yahoo/Sleeper API
+         ↓
+[Aggregate Projections] ← Fantasydata + other sources
+         ↓
+[Reasoning Engine (LLM via Claude API)]
+         ↓
+[Proposed Actions] → Firestore queue (status: "pending_review")
+         ↓
+    [DECISION POINT]
+         ↙         ↘
+[Manual Review]   [Auto-Execute]
+   (UI Gate)      (if confident)
+         ↓             ↓
+    [Execute via Fantasy API]
+```
+
+See **[Intelligence-Layer.md](Intelligence-Layer.md)** for detailed design and schema schema.
+
+---
+
+## Project Structure
+
+```
+/fantasy-agent
+  /packages
+    /web           ← SvelteKit frontend + reporting dashboard
+    /core          ← Shared types, schemas (TypeScript)
+    /functions     ← Firebase Cloud Functions (scheduled jobs)
+    /agent         ← Python service on Cloud Run (reasoning, projections)
+  /infra           ← Terraform or Firebase config
+  /wiki            ← Design and architecture documentation
+```
+
+Use a monorepo (Turborepo or pnpm workspaces) for shared types across frontend and backend.
+
+---
+
+## Data Flow Summary
+
+**Ingestion Path:**
+```
+Yahoo/Sleeper API → Cloud Function → Normalize → Firestore + BigQuery
+```
+
+**Reasoning Path:**
+```
+Firestore snapshot → Cloud Run (Python) → LLM (Claude API) → Proposed actions → Firestore queue
+```
+
+**Action Path:**
+```
+Firestore queue → (Human review or confidence gate) → Cloud Function → Fantasy API
+```
+
+**Analysis Path:**
+```
+BigQuery → Analytical queries → SvelteKit dashboard
+```

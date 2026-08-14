@@ -1,227 +1,319 @@
 # Backend Architecture & Orchestration
 
-The backend is split into two distinct layers: **orchestration and ingestion** (Firebase), and **heavy computation** (Python on Cloud Run).
+The backend is split into two independent rings: **data harvesting** (read-only, scheduled) and **execution** (write operations, event-driven). Both are orchestrated via Firebase with heavy computation delegated to Cloud Run.
 
 ---
 
-## Firebase: Orchestration & Real-Time State
+## Data Harvesting Ring
 
-Firebase serves as the operational backbone, handling scheduled ingestion, real-time data storage, and lightweight business logic.
+Scheduled, read-only operations that pull league state and projections, then store them for analysis.
 
-### Firestore - Operational Database
+### 1. Yahoo/Sleeper API Reads
 
-Stores real-time league state and pending actions. Schema organized by league:
+**Ingestion Trigger** (Cloud Function, runs hourly)
+
+Polls league-specific state and updates Firestore operational database.
+
+| Endpoint | Purpose | Frequency | Storage |
+|----------|---------|-----------|---------|
+| Yahoo: `GET /users/{user_id}/leagues` | List accessible leagues | Hourly | Firestore `metadata/` |
+| Yahoo: `GET /leagues/{league_id}/teams` | Rosters and current lineups | Hourly | Firestore `rosters/` |
+| Yahoo: `GET /leagues/{league_id}/scoreboard` | Live matchup state | Hourly | Firestore `matchups/` |
+| Sleeper: `GET /league/{league_id}` | League metadata | Hourly | Firestore `metadata/` |
+| Sleeper: `GET /league/{league_id}/rosters` | All team rosters | Hourly | Firestore `rosters/` |
+| Sleeper: `GET /league/{league_id}/matchups/{week}` | Matchup details | Hourly | Firestore `matchups/` |
+
+**Constraints:**
+- Yahoo: 400 requests/hour per app (shared across all users)
+- Sleeper: Burst limit with exponential backoff
+- Player status (injuries, bye weeks) updated on each poll
+
+**Result:** Firestore contains fresh operational state for the frontend to display and for recommendations to analyze.
+
+**Data Sync** (Cloud Function, runs daily post-game window)
+
+Pulls final results after games complete and snapshots them for historical analysis.
+
+| Endpoint | Purpose | Storage |
+|----------|---------|---------|
+| Yahoo/Sleeper roster + scores | Final player performance | BigQuery `player_stats` |
+| Yahoo/Sleeper league results | Final matchup outcomes | BigQuery `matchup_results` |
+
+**Result:** BigQuery contains immutable historical records; used to compute recommendation accuracy over time.
+
+---
+
+### 2. Projection Data Source Reads
+
+**Projection Backfill** (Cloud Run, runs nightly ~6pm ET)
+
+Aggregates consensus projections from multiple sources and normalizes to common schema.
+
+| Source | Auth | Endpoint | Frequency | Format |
+|--------|------|----------|-----------|--------|
+| Fantasydata | API key | `GET /nfl/v3/json/PlayerProjectionsByWeek/{week}` | Nightly ~5pm ET | JSON (individual projections) |
+| FantasyPros | API key | `GET /consensus-rankings/` | 2-3x daily | RSS/JSON (consensus) |
+| Sleeper | None | Embedded in `GET /league/{league_id}` | Hourly (via ingestion trigger) | JSON (league-specific) |
+
+**Processing** (Cloud Run service):
+1. Poll all three sources in parallel
+2. Normalize columns: player ID, week, position, projected points
+3. Compute aggregate confidence (multi-source agreement)
+4. Store timestamped snapshot in BigQuery `projection_snapshots`
+
+**Storage:**
+- **BigQuery `projection_snapshots`**: One row per player-week-source combination with timestamp
+  - Used for: Recommendation context, historical accuracy analysis
+  - Retention: Full season + 1 year archive
+
+**Result:** Cloud Run returns aggregated projections to Firestore cache for fast access during recommendation analysis; BigQuery stores full history for validation.
+
+---
+
+## Execution Ring
+
+Event-driven operations that write changes back to Yahoo/Sleeper and query Claude for recommendation reasoning.
+
+### 1. Writes to Yahoo/Sleeper
+
+**Recommendation Executor** (Cloud Function, triggered by user approval)
+
+Executes approved trades, waiver claims, and lineup changes during valid windows.
+
+| Action | Endpoint | Window | Error Handling |
+|--------|----------|--------|----------------|
+| Lineup change | Yahoo: `PUT /teams/{team_id}/coverage_type` | Tue–Thu before 1pm ET | Validate window; fail if locked |
+| Lineup change | Sleeper: `POST /leagues/{league_id}/transactions` | Custom per league | Validate window; fail if locked |
+| Trade/waiver | Yahoo: `POST /transactions/` | Off-season rules | Validate eligibility; queue if invalid |
+| Trade/waiver | Sleeper: `POST /leagues/{league_id}/transactions` | Off-season rules | Validate eligibility; queue if invalid |
+
+**Execution Flow:**
+1. User approves recommendation from Firestore queue (`recommendations/{recommendationId}`)
+2. Validate lineup window and eligibility
+3. Execute API call with retry logic (transient errors: 5 retries, exponential backoff)
+4. Record result in Firestore: `executedAt`, `status`, `result`
+5. Notify user of success/failure
+
+**Storage:** Firestore `recommendations/` tracks execution state:
+- `status`: pending_review → approved → executed (or rejected)
+- `executedAt`: timestamp when change took effect
+- `result`: API response or error message
+
+---
+
+### 2. Claude API Queries
+
+**Recommendation Generator** (Cloud Run, triggered by scheduler or on-demand)
+
+Analyzes roster state + projections and generates recommendations via Claude.
+
+**Endpoint:** `POST /analyze-roster`
+
+**Input:**
+- Current roster (from Firestore `rosters/`)
+- Projections (aggregated from BigQuery, cached in Firestore)
+- Matchup context (from Firestore `matchups/`)
+- Historical accuracy (optional, from BigQuery)
+
+**API Call:**
+```
+POST https://api.anthropic.com/v1/messages
+  {
+    "model": "claude-opus-5",
+    "messages": [{
+      "role": "user",
+      "content": "Analyze roster and recommend lineup/trades:\n{roster}\n{projections}\n{matchup}"
+    }]
+  }
+```
+
+**Processing:**
+1. Call Claude with structured context (roster + projections + matchup)
+2. Parse response for recommended actions and reasoning
+3. Store reasoning + recommendation in Firestore queue for user review
+4. Fail gracefully: if Claude times out or rate-limits, use last known recommendation
+
+**Storage:** Firestore `recommendations/`:
+- `proposedAction`: What to change (e.g., "Bench Player A, start Player B")
+- `reasoning`: Claude's full explanation
+- `confidence`: 0–100 based on projection agreement
+- `createdAt`: When recommendation generated
+
+**Rate Limiting:**
+- Claude API: Queued if hitting rate limit; retry after backoff
+- Backfill: ~30 recommendations per night (one per league per schedule)
+
+---
+
+## Data Storage Tiers
+
+### Firestore (Operational, Real-Time)
+
+Hot data for current league state and recommendations. Full schema:
 
 ```
 /leagues/{leagueId}/
   ├── metadata/
-  │   ├── name
-  │   ├── platform (yahoo|sleeper)
-  │   ├── season
-  │   └── lastSyncedAt
+  │   ├── name, platform (yahoo|sleeper), season, lastSyncedAt
   ├── rosters/{teamId}/
-  │   ├── owner
-  │   ├── players[]
-  │   └── lineupLockedAt
+  │   ├── owner, players[], lineupLockedAt
   ├── matchups/{weekNumber}/
-  │   ├── matchupId
-  │   ├── team1Id
-  │   ├── team2Id
-  │   ├── projectedScore1
-  │   ├── projectedScore2
-  │   └── actualScore (null until complete)
+  │   ├── matchupId, team1Id, team2Id, projectedScore1, projectedScore2, actualScore
   ├── players/{playerId}/
-  │   ├── name
-  │   ├── position
-  │   ├── team
-  │   ├── status (active|injured|suspended|bye)
-  │   ├── byeWeek
-  │   └── lastUpdatedAt
+  │   ├── name, position, team, status (active|injured|bye), byeWeek, lastUpdatedAt
   └── recommendations/{recommendationId}/
       ├── status (pending_review|approved|rejected|executed)
-      ├── proposedAction
-      ├── reasoning
-      ├── confidence
-      ├── createdAt
-      ├── executedAt
-      └── result
+      ├── proposedAction, reasoning, confidence, createdAt, executedAt, result
 ```
 
-### Cloud Functions - Scheduled Triggers
+**Retention:** Current season + 4 weeks into next season
 
-Lightweight Node.js functions handle orchestration and lightweight tasks:
+### BigQuery (Historical, Immutable)
 
-**Ingestion Trigger** (runs hourly)
-- Polls Yahoo/Sleeper APIs for roster/matchup changes
-- Triggers projection pipeline via Cloud Tasks
-- Updates real-time player status
+Archive for projections and results. Used for accuracy analysis and model evaluation.
 
-**Recommendation Executor** (runs during valid lineup windows)
-- Picks up approved recommendations from Firestore queue
-- Executes via Fantasy API
-- Records execution result and status
+| Table | Rows | Updated | Used For |
+|-------|------|---------|----------|
+| `projection_snapshots` | 1000s per week | Nightly | Recommendation context, accuracy validation |
+| `player_stats` | 1000s per week | Daily post-game | Historical performance, model calibration |
+| `matchup_results` | 100s per week | Daily post-game | Win prediction accuracy, recommendation quality |
+| `recommendation_log` | 100s per season | Per execution | User approval rate, recommendation ROI |
 
-**Data Sync** (runs daily post-games)
-- Pulls final game results and player stats
-- Updates BigQuery snapshots
-- Computes historical accuracy metrics
+**Retention:** Full season + 3 years for model training
 
 ### Secret Manager
 
-Stores encrypted credentials:
-- Yahoo OAuth tokens (with refresh token rotation)
-- Sleeper API keys (if needed)
-- External API credentials (Fantasydata, FantasyPros)
+Encrypted credentials with automatic rotation.
 
-**Token Lifecycle:**
-- OAuth tokens stored encrypted with TTL
-- Refresh tokens auto-rotated before expiry
-- Failed refresh triggers alert and manual intervention
+| Credential | Rotation | Stored |
+|------------|----------|--------|
+| Yahoo OAuth tokens | 15 min before expiry | Secret Manager |
+| Sleeper API keys | Manual (if used) | Secret Manager |
+| Fantasydata API key | Manual | Secret Manager |
+| FantasyPros API key | Manual | Secret Manager |
+| Claude API key | Manual | Secret Manager |
 
 ---
 
-## Cloud Run: Heavy Computation
+## Service Deployment
 
-A stateless Python service for multi-second operations that don't fit Firebase's constraints.
+### Cloud Functions (Node.js)
 
-### Why Python + Cloud Run?
+Lightweight orchestration and scheduled triggers. Auto-scales.
 
-| Factor | Cloud Functions | Cloud Run |
-|--------|-----------------|-----------|
-| **Timeout** | 9 minutes | 60 minutes (configurable) |
-| **Cold start** | ~100ms | ~1-2s |
-| **Libraries** | Node.js only | Python + full data ecosystem |
-| **Cost** | Per-invocation | Per-second (scales to $0) |
+**Ingestion Trigger** (hourly schedule)
+- Polls Yahoo/Sleeper APIs
+- Queries projections from BigQuery cache
+- Updates Firestore operational state
+- Timeout: 540s (9 minutes)
 
-For projection aggregation + LLM reasoning, Cloud Run is worth the extra complexity.
+**Recommendation Executor** (event-driven on Firestore write)
+- Picks up approved recommendations
+- Calls Fantasy API
+- Records result
+- Timeout: 300s (5 minutes)
 
-### Service Architecture
+**Data Sync** (daily post-game schedule)
+- Pulls results from Fantasy API
+- Archives to BigQuery
+- Timeout: 540s (9 minutes)
+
+### Cloud Run (Python)
+
+Stateless service for heavy computation. Scales to zero when idle.
+
+**Endpoints:**
+
+- `POST /analyze-roster` — Generate recommendations
+  - Aggregates projections from BigQuery
+  - Calls Claude API
+  - Writes recommendations to Firestore
+  - Timeout: 300s
+
+- `POST /backfill-projections` — Aggregate projection sources
+  - Polls Fantasydata, FantasyPros, Sleeper in parallel
+  - Normalizes and deduplicates
+  - Stores snapshots in BigQuery
+  - Timeout: 300s
+
+- `GET /health` — Liveness probe for Cloud Run
+
+**Dependencies:**
 
 ```
-POST /analyze-roster
-  ├── Input: current roster, projections, matchup
-  ├── Step 1: Aggregate projections from cache + API
-  ├── Step 2: Call Claude API with structured context
-  ├── Step 3: Generate recommendations with reasoning
-  └── Output: recommendation objects → Firestore queue
-
-POST /backfill-projections
-  ├── Input: week, player list
-  ├── Step 1: Poll Fantasydata, FantasyPros, Sleeper in parallel
-  ├── Step 2: Normalize to common schema
-  ├── Step 3: Store snapshots in BigQuery
-  └── Output: success/failure status
-
-GET /health
-  └── Liveness check for Cloud Run health probes
+google-cloud-firestore    # Read rosters, write recommendations
+google-cloud-bigquery     # Query/write projection snapshots
+anthropic                 # Claude API client
+pandas                    # Data normalization
+requests                  # HTTP to projection APIs
 ```
 
-### Dependencies
-
-- `google-cloud-firestore` — Read rosters, write recommendations
-- `google-cloud-bigquery` — Store projection snapshots
-- `pandas` — Data normalization and aggregation
-- `anthropic` — Claude API client for reasoning
-- `requests` — HTTP calls to projection APIs
-
-### Environment Variables
-
+**Environment:**
 ```
 FIRESTORE_PROJECT_ID=fantasy-advisor
 BIGQUERY_DATASET=projections
 CLAUDE_API_KEY=sk-...
 FANTASYDATA_API_KEY=...
+FANTASYPROAPI_KEY=...
 DEPLOYMENT_ENV=production
 LOG_LEVEL=INFO
 ```
 
 ---
 
-## API Integration Points
-
-### Yahoo Fantasy Sports API
-
-**Authentication:** OAuth 2.0 with 3-legged flow
-- User authorizes via Yahoo login
-- Token stored encrypted in Secret Manager
-- Auto-refresh 15 minutes before expiry
-
-**Key Endpoints:**
-- `GET /users/{user_id}/leagues` — List leagues
-- `GET /leagues/{league_id}/teams` — Team rosters
-- `GET /leagues/{league_id}/scoreboard` — Matchups
-- `PUT /teams/{team_id}/coverage_type` — Change lineup (requires valid window)
-
-**Rate Limit:** 400 requests/hour per app
-
-### Sleeper API
-
-**Authentication:** None (public reads) or API key (private leagues)
-
-**Key Endpoints:**
-- `GET /league/{league_id}` — League metadata
-- `GET /league/{league_id}/rosters` — All rosters
-- `GET /league/{league_id}/matchups/{week}` — Matchups
-- `POST /leagues/{league_id}/transactions` — Execute trades/waiver moves
-
-**Rate Limit:** Burst limit with backoff
-
-### Projection Sources
-
-**Fantasydata.com**
-- API key auth
-- Endpoint: `/nfl/v3/json/PlayerProjectionsByWeek/{week}`
-- Updates: Daily around 5pm ET
-
-**FantasyPros**
-- API key auth
-- Endpoint: `/consensus-rankings/` (via RSS/JSON)
-- Updates: Multiple times daily
-
-**Sleeper Native**
-- No auth needed
-- Embedded in league metadata responses
-- Updates: Nightly
-
----
-
 ## Error Handling & Resilience
 
-### Retry Strategy
+### Data Harvesting Ring
 
-- **Transient errors** (timeout, 5xx): exponential backoff, max 5 retries
-- **Auth errors** (401, 403): attempt token refresh once, then alert
-- **Rate limit** (429): queue task for exponential backoff
-- **Data errors** (400, invalid schema): log and skip, don't retry
+| Failure | Strategy |
+|---------|----------|
+| Fantasy API unavailable | Serve cached data from Firestore; alert on 3 consecutive failures |
+| Projection API timeout | Use last known BigQuery snapshot; flag confidence as "low" |
+| Auth token expired | Auto-refresh via Secret Manager; alert if refresh fails |
+| Rate limit (429) | Queue task for exponential backoff; resume after window |
+| Invalid data (400) | Log and skip; do not retry (likely permanent schema error) |
 
-### Failure Modes
+### Execution Ring
 
-- **Fantasy API down:** Serve cached data from Firestore, alert user
-- **Projection service timeout:** Use last known snapshot, flag confidence as low
-- **LLM API rate limit:** Queue recommendation for retry, notify user
-- **Ingestion failure:** Continue with stale data, increment error counter, alert after 3 consecutive failures
+| Failure | Strategy |
+|---------|----------|
+| Lineup window closed | Reject recommendation; notify user of next valid window |
+| Trade validation fails | Queue for manual review; alert user |
+| Claude API rate limit | Queue recommendation for retry; notify user of delay |
+| Execution (write) fails | Transient: 5 retries with exponential backoff; Permanent: alert user |
 
 ---
 
 ## Monitoring & Logging
 
-Key metrics to track:
-- API call latency (by endpoint and source)
-- Error rates (by error type)
-- Recommendation quality (accuracy, user approval rate)
-- Cloud Run cold start frequency and duration
-- BigQuery query costs
+### Key Metrics
 
-Logs sent to Cloud Logging, queryable and alertable.
+**Harvesting:**
+- Ingestion latency (per API endpoint)
+- Ingestion error rate (by error type)
+- Projection source agreement (variance between Fantasydata, FantasyPros, Sleeper)
+
+**Execution:**
+- Recommendation approval rate (user acceptance % of generated recs)
+- Recommendation ROI (winnings impact vs. no recommendation)
+- Execution latency (approval → change applied)
+
+**Infrastructure:**
+- Cloud Run cold start frequency and duration
+- BigQuery query cost per week
+- Firestore read/write throughput
+
+All logs go to Cloud Logging, searchable and alertable.
 
 ---
 
 ## Security Considerations
 
 - All external API calls use TLS 1.2+
-- OAuth tokens stored encrypted at rest
-- Secret Manager used exclusively for credentials
+- OAuth tokens stored encrypted at rest in Secret Manager
 - Cloud Run service configured with minimal IAM permissions
-- Firestore security rules restrict to authenticated users only
-- BigQuery datasets not readable from frontend (analysis via Cloud Functions)
-- All external data validated before Firestore write
+- Firestore security rules restrict all access to authenticated users only
+- BigQuery datasets not readable from frontend (queries only via Cloud Functions)
+- Recommendation data in Firestore is user-scoped (users see only their leagues)
+- All incoming data validated and sanitized before Firestore write
+- BigQuery audit logs track all data access
